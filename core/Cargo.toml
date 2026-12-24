@@ -1,0 +1,22 @@
+[package]
+name = "circuit-core"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+description = "Reads boards, schematics, footprints and symbols for Circuit Quick Look"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.test]
+opt-level = 1
+overflow-checks = true
