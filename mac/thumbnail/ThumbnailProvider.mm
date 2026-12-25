@@ -28,6 +28,9 @@ static const NSTimeInterval kMaxSeconds = 20;
     BOOL (^cancelled)(void) = ^{ return (BOOL)(limit.timeIntervalSinceNow < 0); };
     CIRLoadedDocument *document = [CIRLoadedDocument documentWithContentsOfURL:request.fileURL cancelled:cancelled error:&error];
     CIRLoadedDrawing *drawing = [document drawItem:0 cancelled:cancelled error:&error];
+    // The first symbol of a library can be empty. A later one stands for it then.
+    for (NSUInteger i = 1; !drawing && document.kind == CIRLibrary && i < MIN(document.itemCount, 20ul) && !cancelled(); ++i)
+        drawing = [document drawItem:i cancelled:cancelled error:&error];
     if (!drawing) {
         handler(nil, error ?: [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadUnknownError userInfo:nil]);
         return;

@@ -37,7 +37,13 @@
 
 - (void)viewDidDisappear {
     [super viewDidDisappear];
-    [(CIRViewerView *)self.view cancel];
+    [(CIRViewerView *)self.view suspend];
+}
+
+// Quick Look can hide a preview and show the same one again.
+- (void)viewWillAppear {
+    [super viewWillAppear];
+    [(CIRViewerView *)self.view resume];
 }
 
 @end

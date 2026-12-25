@@ -1,6 +1,6 @@
 //! Boards and footprints.
 use crate::camera::Rect;
-use crate::common::{distance, expand, picture, place, points, stroke, text_style, ImageSource, Point};
+use crate::common::{distance, expand, in_other_cell, picture, place, points, stroke, text_style, word, ImageSource, Point};
 use crate::error::{Error, Lang};
 use crate::fill::Rule;
 use crate::scene::{arc_points, arc_through, bezier, cut, Builder, Color, Layer, Line, Scene, BACK, FRONT};
@@ -51,6 +51,8 @@ const LEVEL_NUMBERS: i32 = 7000;
 const ZONES: i32 = 0;
 const TRACKS: i32 = 1;
 const PADS: i32 = 2;
+/// Letters that are left free in a painted box.
+const GAPS: i32 = 3;
 
 /// Moves and turns what is in a footprint.
 #[derive(Clone, Copy)]
@@ -89,7 +91,8 @@ struct Board<'a, 'f> {
     holes: usize,
     numbers: [usize; 2],
     zone_lines: usize,
-    zones: Vec<(usize, Vec<Vec<Point>>)>,
+    /// Filled areas, to be cut later, each with all batches that it is in.
+    zones: Vec<(Vec<usize>, Vec<Vec<Point>>)>,
     outline: Vec<Vec<Point>>,
     properties: HashMap<String, String>,
     images: Option<ImageSource<'a>>,
@@ -131,8 +134,8 @@ fn look(name: &str, footprint: bool) -> (u32, u32, i32, bool) {
 }
 
 impl<'a, 'f> Board<'a, 'f> {
-    fn new(origin: Point, fonts: Fonts<'f>, images: Option<ImageSource<'a>>, lang: Lang, footprint: bool) -> Self {
-        let mut b = Builder::new(origin, fonts);
+    fn new(origin: Point, fonts: Fonts<'f>, images: Option<ImageSource<'a>>, lang: Lang, footprint: bool, cancelled: &'f (dyn Fn() -> bool + Sync)) -> Self {
+        let mut b = Builder::new(origin, fonts, cancelled);
         b.detail = 1.0;
         let mut own = |english: &str, turkish: &str, c: (Color, Color), level: i32, views: u8, visible: bool, listed: bool| {
             b.layer(Layer {
@@ -231,8 +234,13 @@ impl<'a, 'f> Board<'a, 'f> {
 
     /// The layers that a list such as `(layers *.Cu F.Mask)` names.
     fn names(&self, list: Option<Node>) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out: Vec<String> = Vec::new();
+        let mut known: Vec<&[u8]> = Vec::new();
         for item in list.into_iter().flat_map(|l| l.args()).filter(|a| !a.is_list()).take(100) {
+            if known.contains(&item.bytes()) {
+                continue;
+            }
+            known.push(item.bytes());
             let name = item.text();
             match name.strip_prefix("*.").or(name.strip_prefix("F&B.")) {
                 Some("Cu") if name.starts_with('*') && !self.copper.is_empty() => out.extend(self.copper.iter().cloned()),
@@ -240,15 +248,18 @@ impl<'a, 'f> Board<'a, 'f> {
                 None => out.push(name.into_owned()),
             }
         }
+        // Once on each layer, also if the list has it twice, as in `*.Cu F.Cu`.
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|n| seen.insert(n.clone()));
         out
     }
 
     fn layer_of(&self, item: Node) -> Vec<String> {
-        let names = self.names(item.find("layer"));
-        if names.is_empty() {
-            self.names(item.find("layers"))
-        } else {
-            names
+        // Only the first word is a name. `knockout` can follow.
+        match item.find("layer").and_then(|l| l.arg(0)).filter(|a| !a.is_list()) {
+            Some(name) if !name.bytes().contains(&b'*') && !name.bytes().contains(&b'&') => vec![name.text().into_owned()],
+            Some(_) => self.names(item.find("layer")),
+            None => self.names(item.find("layers")),
         }
     }
 
@@ -256,6 +267,9 @@ impl<'a, 'f> Board<'a, 'f> {
     // board with gr_.
     fn graphic(&mut self, item: Node, kind: &str, frame: &Frame) {
         for name in self.layer_of(item) {
+            if !self.b.go(10) {
+                return;
+            }
             let batch = self.batch(&name);
             let edge = name == "Edge.Cuts";
             self.shape(item, kind, frame, batch, false, edge);
@@ -324,7 +338,7 @@ impl<'a, 'f> Board<'a, 'f> {
             }
         };
         let line = frame.all(line);
-        if line.is_empty() {
+        if line.is_empty() || !self.b.go(line.len()) {
             return;
         }
         if closed && solid && !edge {
@@ -364,11 +378,24 @@ impl<'a, 'f> Board<'a, 'f> {
             style.angle = upright(angle);
         }
         let content = self.expand(content);
+        let knockout = item.find("layer").is_some_and(|l| l.has("knockout"));
         for name in self.layer_of(item) {
-            let batch = self.batch(&name);
+            let mut batch = self.batch(&name);
+            if knockout && !content.is_empty() {
+                // A painted box, and the letters are free in it.
+                let corners = text::frame(&mut self.b.fonts, &content, frame.apply(at), &style);
+                let [a, b, c, d] = corners;
+                // It goes together with its letters where they are too small.
+                self.b.vertices(batch, &[a, b, c, a, c, d], style.height);
+                let layer = self.layer(&name);
+                batch = self.b.batch(layer, GAPS, Some(BASE));
+            }
             if let Some(cache) = item.find("render_cache").filter(|_| !inside && style.face.is_some()) {
                 let mut any = false;
                 for polygon in cache.all("polygon") {
+                    if !self.b.go(10) {
+                        return;
+                    }
                     let contours: Vec<Vec<Point>> =
                         polygon.all("pts").map(|p| p.all("xy").filter_map(|xy| xy.pair()).collect()).collect();
                     any |= !contours.is_empty();
@@ -482,11 +509,14 @@ impl<'a, 'f> Board<'a, 'f> {
         for name in self.layer_of(item) {
             let batch = self.batch(&name);
             for l in &lines {
+                if !self.b.go(l.len()) {
+                    return;
+                }
                 self.b.polyline(batch, &frame.all(l.clone()), width.clamp(0.0, 10.0));
             }
         }
         if let Some(t) = item.find("gr_text").or(item.find("fp_text")) {
-            self.text(t, &t.arg_text(0), frame, false);
+            self.text(t, &word(t, 0), frame, false);
         }
     }
 
@@ -499,6 +529,10 @@ impl<'a, 'f> Board<'a, 'f> {
         for f in &filled {
             let own = self.names(f.find("layer"));
             let contour = frame.all(points(*f));
+            if !self.b.go(contour.len()) {
+                return;
+            }
+            let mut batches = Vec::new();
             for name in if own.is_empty() { &names } else { &own } {
                 let batch = self.zone_batch(name);
                 if thick && min > 0.0 {
@@ -506,11 +540,15 @@ impl<'a, 'f> Board<'a, 'f> {
                     line.extend(contour.first());
                     self.b.polyline(batch, &line, min);
                 }
-                self.zones.push((batch, vec![contour.clone()]));
+                batches.push(batch);
             }
+            self.zones.push((batches, vec![contour]));
         }
         for s in item.all("fill_segments") {
             for name in &names {
+                if !self.b.go(1000) {
+                    return;
+                }
                 let batch = self.zone_batch(name);
                 for pair in frame.all(points(s)).chunks(2) {
                     self.b.polyline(batch, pair, min);
@@ -524,6 +562,9 @@ impl<'a, 'f> Board<'a, 'f> {
         let batch = self.b.batch(self.zone_lines, 0, None);
         for outline in item.all("polygon") {
             let mut line = frame.all(points(outline));
+            if !self.b.go(line.len()) {
+                return;
+            }
             line.extend(line.first().copied());
             self.b.styled(batch, &line, 0.0, Line::Solid);
         }
@@ -576,6 +617,9 @@ impl<'a, 'f> Board<'a, 'f> {
         let center = Frame { at: own.apply(offset), ..own };
         if !bare {
             for name in &layers {
+                if !self.b.go(10) {
+                    return;
+                }
                 let batch = if name.is_empty() { self.b.batch(self.pads, 0, None) } else { self.pad_batch(name) };
                 self.pad_shape(item, &item.arg_text(2), size, &center, batch, true);
             }
@@ -672,6 +716,9 @@ impl<'a, 'f> Board<'a, 'f> {
                 let round = anchor != "rect";
                 self.pad_shape(item, if round { "circle" } else { "rect" }, size, f, batch, false);
                 for p in item.find("primitives").filter(|_| primitives).into_iter().flat_map(|p| p.lists()) {
+                    if !self.b.go(10) {
+                        return;
+                    }
                     let tag = String::from_utf8_lossy(p.tag()).into_owned();
                     match tag.strip_prefix("gr_") {
                         Some("bbox") | None if tag != "bezier" => {}
@@ -687,23 +734,28 @@ impl<'a, 'f> Board<'a, 'f> {
         self.info.footprints += 1;
         let (at, angle) = if in_file { ([0.0; 2], 0.0) } else { place(item).unwrap_or(([0.0; 2], 0.0)) };
         let frame = Frame::new(at, angle);
+        // Unlike all other parts, zones are at their places on the board.
+        let on_board = Frame::new([0.0; 2], 0.0);
         self.properties.clear();
         for p in item.all("property") {
-            self.properties.insert(p.arg_text(0).into_owned(), p.arg_text(1).into_owned());
+            self.properties.insert(word(p, 0).into_owned(), word(p, 1).into_owned());
         }
         for (word, name) in [("reference", "Reference"), ("value", "Value")] {
-            if let Some(t) = item.all("fp_text").find(|t| t.arg_text(0) == word) {
-                self.properties.insert(name.into(), t.arg_text(1).into_owned());
+            if let Some(t) = item.all("fp_text").find(|t| crate::common::word(*t, 0) == word) {
+                self.properties.insert(name.into(), crate::common::word(t, 1).into_owned());
             }
         }
         for part in item.lists() {
+            if !self.b.go(10) {
+                return;
+            }
             match part.tag() {
                 b"pad" => self.pad(part, &frame),
-                b"fp_text" => self.text(part, &part.arg_text(1), &frame, true),
+                b"fp_text" => self.text(part, &word(part, 1), &frame, true),
                 // From version 8 on, reference and value are properties.
-                b"property" if part.find("layer").is_some() => self.text(part, &part.arg_text(1), &frame, true),
-                b"fp_text_box" => self.text_box(part, &part.args().find(|a| !a.is_list() && a.bytes() != b"locked").map_or("".into(), Node::text), &frame),
-                b"zone" => self.zone(part, &frame),
+                b"property" if part.find("layer").is_some() => self.text(part, &word(part, 1), &frame, true),
+                b"fp_text_box" => self.text_box(part, &word(part, 0), &frame),
+                b"zone" => self.zone(part, &on_board),
                 b"dimension" => self.dimension(part, &frame),
                 b"image" if in_file => {
                     self.image(part);
@@ -758,10 +810,16 @@ impl<'a, 'f> Board<'a, 'f> {
             b"segment" | b"arc" => self.track(item),
             b"via" => self.via(item),
             b"zone" => self.zone(item, &frame),
-            b"gr_text" => self.text(item, &item.arg_text(0), &frame, false),
-            b"gr_text_box" => self.text_box(item, &item.arg_text(0), &frame),
+            b"gr_text" => self.text(item, &word(item, 0), &frame, false),
+            b"gr_text_box" => self.text_box(item, &word(item, 0), &frame),
             b"table" => {
                 for cell in item.find("cells").into_iter().flat_map(|c| c.lists()) {
+                    if !self.b.go(10) {
+                        return;
+                    }
+                    if in_other_cell(cell) {
+                        continue;
+                    }
                     self.text_box(cell, &cell.arg_text(0), &frame);
                 }
             }
@@ -784,10 +842,11 @@ impl<'a, 'f> Board<'a, 'f> {
         let mut out = Vec::new();
         // The ends, in a grid, to find neighbors.
         let cell = |p: Point| ((p[0] / NEAR).round() as i64, (p[1] / NEAR).round() as i64);
-        let mut ends: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        // First how many of a place are known to be used.
+        let mut ends: HashMap<(i64, i64), (usize, Vec<usize>)> = HashMap::new();
         for (i, p) in parts.iter().enumerate() {
-            ends.entry(cell(p[0])).or_default().push(i);
-            ends.entry(cell(p[p.len() - 1])).or_default().push(i);
+            ends.entry(cell(p[0])).or_default().1.push(i);
+            ends.entry(cell(p[p.len() - 1])).or_default().1.push(i);
         }
         let mut used = vec![false; parts.len()];
         for i in 0..parts.len() {
@@ -803,10 +862,17 @@ impl<'a, 'f> Board<'a, 'f> {
                 }
                 let (cx, cy) = cell(end);
                 let near = (-1..=1).flat_map(|x| (-1..=1).map(move |y| (cx + x, cy + y)));
-                let next = near.filter_map(|c| ends.get(&c)).flatten().copied().filter(|&k| !used[k]).find_map(|k| {
-                    let p = &parts[k];
-                    let (first, last) = (distance(p[0], end), distance(p[p.len() - 1], end));
-                    (first.min(last) <= NEAR).then_some((k, last < first))
+                let watch = &mut self.b.watch;
+                let next = near.into_iter().find_map(|c| {
+                    let (start, list) = ends.get_mut(&c)?;
+                    while list.get(*start).is_some_and(|&k| used[k]) {
+                        *start += 1;
+                    }
+                    list[*start..].iter().take_while(|_| watch.go(1)).copied().filter(|&k| !used[k]).find_map(|k| {
+                        let p = &parts[k];
+                        let (first, last) = (distance(p[0], end), distance(p[p.len() - 1], end));
+                        (first.min(last) <= NEAR).then_some((k, last < first))
+                    })
                 });
                 let Some((k, reversed)) = next else { return Vec::new() };
                 used[k] = true;
@@ -821,16 +887,19 @@ impl<'a, 'f> Board<'a, 'f> {
         out
     }
 
-    fn finish(mut self, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(Scene, Info), Error> {
+    fn finish(mut self) -> Result<(Scene, Info), Error> {
         let zones = std::mem::take(&mut self.zones);
-        let (batches, areas): (Vec<usize>, Vec<Vec<Vec<Point>>>) = zones.into_iter().unzip();
-        let made = cut(&areas, self.b.origin(), cancelled);
-        if cancelled() {
-            return Err(Error::Cancelled);
+        self.b.check()?;
+        let (batches, areas): (Vec<Vec<usize>>, Vec<Vec<Vec<Point>>>) = zones.into_iter().unzip();
+        let made = cut(&areas, self.b.origin(), &self.b.watch);
+        for ((batches, area), vertices) in batches.into_iter().zip(&areas).zip(made) {
+            // So much, that it looks at the clock.
+            self.b.go(200_000);
+            for batch in batches {
+                self.b.add_filled(batch, &vertices, area);
+            }
         }
-        for ((batch, area), vertices) in batches.into_iter().zip(&areas).zip(made) {
-            self.b.add_filled(batch, vertices, area);
-        }
+        self.b.check()?;
         let mut board = Rect::EMPTY;
         for &p in self.outline.iter().flatten() {
             board.add(p, 0.0);
@@ -844,9 +913,10 @@ impl<'a, 'f> Board<'a, 'f> {
             self.b.layers[self.zone_lines].visible = true;
         }
         self.info.size = board.size();
+        // A footprint can have only a part of the outline.
         let mut bounds = board;
-        if bounds.is_empty() {
-            bounds = self.b.bounds;
+        if bounds.is_empty() || self.footprint {
+            bounds = self.b.visible_bounds();
         }
         if !bounds.is_empty() && bounds.size()[0].max(bounds.size()[1]) < 0.01 {
             bounds.add(bounds.center(), 1.0);
@@ -874,11 +944,11 @@ pub fn read<'a, 'f>(
     fonts: Fonts<'f>,
     images: Option<ImageSource<'a>>,
     lang: Lang,
-    cancelled: &(dyn Fn() -> bool + Sync),
+    cancelled: &'f (dyn Fn() -> bool + Sync),
 ) -> Result<(Scene, Info), Error> {
     let is_board = root.tag() == b"kicad_pcb";
     let origin = if is_board { first_point(root) } else { [0.0; 2] };
-    let mut board = Board::new(origin, fonts, images, lang, !is_board);
+    let mut board = Board::new(origin, fonts, images, lang, !is_board, cancelled);
     let version = root.num_of("version");
     // Files without a version are footprints from before version 6.
     let raw_version: f64 = root.find("version").and_then(|v| v.arg(0)).and_then(|v| std::str::from_utf8(v.bytes()).ok()?.parse().ok()).unwrap_or(0.0);
@@ -907,12 +977,9 @@ pub fn read<'a, 'f>(
             board.layer(name);
         }
         board.info.nets = root.all("net").filter(|n| !n.arg_text(1).is_empty()).count();
-        for (n, item) in root.lists().enumerate() {
-            if n % 512 == 0 && cancelled() {
-                return Err(Error::Cancelled);
-            }
-            if board.b.overflow {
-                return Err(Error::TooLarge);
+        for item in root.lists() {
+            if !board.b.go(10) {
+                break;
             }
             board.board_item(item);
         }
@@ -920,5 +987,5 @@ pub fn read<'a, 'f>(
         board.copper = vec!["F.Cu".into(), "B.Cu".into()];
         board.footprint(root, true);
     }
-    board.finish(cancelled)
+    board.finish()
 }

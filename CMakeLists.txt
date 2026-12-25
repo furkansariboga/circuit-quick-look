@@ -7,7 +7,7 @@ set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
-project(CircuitQuickLook VERSION 1.0.0 LANGUAGES C CXX OBJCXX)
+project(CircuitQuickLook VERSION 1.0.1 LANGUAGES C CXX OBJCXX)
 
 option(CIR_DIAGNOSTICS "The preview extension logs what it shows. Only for tests." OFF)
 option(CIR_SELF_TEST "With CIR_DIAGNOSTICS: it also moves the drawing by itself." OFF)

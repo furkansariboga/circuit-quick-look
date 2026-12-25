@@ -33,8 +33,11 @@ impl Edge {
 /// How much work one area may take. An ordinary large one needs 1 % of this.
 const MAX_STEPS: usize = 400_000_000;
 
-/// Returns false if the area was too complex, and then it is not complete.
-pub fn fill(contours: &[Vec<[f64; 2]>], rule: Rule, out: &mut dyn FnMut(Trapezoid)) -> bool {
+/// So often is `go_on` asked.
+const STEPS_BETWEEN: usize = 1 << 20;
+
+/// Returns false if the area was too complex, or if `go_on` said so. Then it is not complete.
+pub fn fill(contours: &[Vec<[f64; 2]>], rule: Rule, go_on: &mut dyn FnMut() -> bool, out: &mut dyn FnMut(Trapezoid)) -> bool {
     let mut edges = Vec::new();
     for c in contours {
         for (i, &a) in c.iter().enumerate() {
@@ -60,7 +63,7 @@ pub fn fill(contours: &[Vec<[f64; 2]>], rule: Rule, out: &mut dyn FnMut(Trapezoi
     let mut active: Vec<(f64, u32)> = Vec::new(); // x in the middle of the slab
     let mut spans: Vec<(u32, u32, f64)> = Vec::new(); // left, right, top
     let mut fresh: Vec<(u32, u32, f64)> = Vec::new();
-    let (mut added, mut steps) = (0, 0usize);
+    let (mut added, mut steps, mut asked) = (0, 0usize, 0usize);
     let mut top = match levels.first() {
         Some(&y) => y,
         None => return true,
@@ -70,6 +73,7 @@ pub fn fill(contours: &[Vec<[f64; 2]>], rule: Rule, out: &mut dyn FnMut(Trapezoi
         let mut bottom = levels[level];
         let near = top + 1e-9;
         active.retain(|&(_, e)| edges[e as usize].y1 > near);
+        let known = active.len();
         while added < edges.len() && edges[added].y0 <= near {
             if edges[added].y1 > near {
                 active.push((0.0, added as u32));
@@ -79,6 +83,12 @@ pub fn fill(contours: &[Vec<[f64; 2]>], rule: Rule, out: &mut dyn FnMut(Trapezoi
         steps += active.len() + 1;
         if steps > MAX_STEPS {
             return false;
+        }
+        if steps - asked > STEPS_BETWEEN {
+            asked = steps;
+            if !go_on() {
+                return false;
+            }
         }
         // In the right order just below the top...
         for a in &mut active {
@@ -91,7 +101,14 @@ pub fn fill(contours: &[Vec<[f64; 2]>], rule: Rule, out: &mut dyn FnMut(Trapezoi
                 edges[a.1 as usize].slope < edges[b.1 as usize].slope
             }
         };
+        // Many new edges in any order would take too long one by one.
+        if active.len() - known > 32 {
+            active.sort_by(|a, b| a.0.total_cmp(&b.0).then(edges[a.1 as usize].slope.total_cmp(&edges[b.1 as usize].slope)));
+        }
         for i in 1..active.len() {
+            if steps > MAX_STEPS {
+                return false;
+            }
             let mut k = i;
             while k > 0 && before(&active[k], &active[k - 1]) {
                 active.swap(k, k - 1);

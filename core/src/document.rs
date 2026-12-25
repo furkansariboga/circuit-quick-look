@@ -74,9 +74,10 @@ impl Document {
             _ => return Err(Error::NotSupported),
         };
         let items = if kind == Kind::Library {
+            let mut known = std::collections::HashMap::new();
             let items: Vec<Item> = schematic::symbols(tree.root())
                 .into_iter()
-                .map(|s| Item { description: s.field("Description").or(s.field("ki_description")).unwrap_or_default(), name: s.name })
+                .map(|s| Item { description: s.description(&mut known), name: s.name })
                 .collect();
             if items.is_empty() {
                 return Err(Error::Nothing);
@@ -143,7 +144,7 @@ impl Document {
                 (scene, info.unknown)
             }
             Kind::Library => {
-                let (scene, info) = schematic::read_symbol(&self.tree, index, fonts, lang)?;
+                let (scene, info) = schematic::read_symbol(&self.tree, index, fonts, lang, cancelled)?;
                 let item = &self.items[index];
                 parts.push(item.name.clone());
                 parts.push(count(info.pins, "pin", "pins", "bacak"));

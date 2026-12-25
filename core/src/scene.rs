@@ -6,6 +6,7 @@ use crate::error::Error;
 use crate::fill::{fill, Rule};
 use crate::text::Fonts;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 pub type Color = [u8; 4];
 
@@ -92,7 +93,52 @@ impl Scene {
     }
 }
 
-const MAX_ELEMENTS: usize = 24_000_000;
+/// In corners of triangles. A line takes the memory of two.
+const MAX_ELEMENTS: usize = 20_000_000;
+const LINE: usize = 2;
+/// A drawing that is not ready after this time never will be.
+const MAX_TIME: Duration = Duration::from_secs(20);
+/// All pictures together, in bytes. One has at most 16 MB.
+const MAX_PICTURES: usize = 200_000_000;
+/// How often the elements may cover the whole drawing. Large real boards have
+/// less than 1 % of this, and a graphics card stops to answer at far more.
+const MAX_COVERS: f64 = 3000.0;
+
+/// Asks now and then whether to go on, so that no single item of a file can keep
+/// the reader busy.
+pub struct Watch<'f> {
+    cancelled: &'f (dyn Fn() -> bool + Sync),
+    start: Instant,
+    work: usize,
+    next: usize,
+    stopped: Option<Error>,
+}
+
+impl<'f> Watch<'f> {
+    pub fn new(cancelled: &'f (dyn Fn() -> bool + Sync)) -> Self {
+        Watch { cancelled, start: Instant::now(), work: 0, next: 0, stopped: None }
+    }
+    /// Counts `n` small steps. False: stop.
+    pub fn go(&mut self, n: usize) -> bool {
+        self.work += n + 1;
+        if self.work > self.next && self.stopped.is_none() {
+            self.next = self.work + 200_000;
+            self.stopped = self.ask();
+        }
+        self.stopped.is_none()
+    }
+    /// The same without counting, from any thread.
+    fn ask(&self) -> Option<Error> {
+        if (self.cancelled)() {
+            Some(Error::Cancelled)
+        } else {
+            (self.start.elapsed() > MAX_TIME).then_some(Error::TooLarge)
+        }
+    }
+    pub fn check(&self) -> Result<(), Error> {
+        self.stopped.clone().map_or(Ok(()), Err)
+    }
+}
 
 struct Pending {
     layer: usize,
@@ -112,7 +158,9 @@ pub struct Builder<'f> {
     origin: [f64; 2],
     pub bounds: Rect,
     pub fonts: Fonts<'f>,
+    pub watch: Watch<'f>,
     count: usize,
+    picture_bytes: usize,
     pub overflow: bool,
     /// Texts smaller than this on the screen are left out. Off for page texts.
     pub detail: f32,
@@ -199,7 +247,7 @@ pub enum Line {
 }
 
 impl<'f> Builder<'f> {
-    pub fn new(origin: [f64; 2], fonts: Fonts<'f>) -> Self {
+    pub fn new(origin: [f64; 2], fonts: Fonts<'f>, cancelled: &'f (dyn Fn() -> bool + Sync)) -> Self {
         Builder {
             layers: Vec::new(),
             batches: Vec::new(),
@@ -208,10 +256,23 @@ impl<'f> Builder<'f> {
             origin,
             bounds: Rect::EMPTY,
             fonts,
+            watch: Watch::new(cancelled),
             count: 0,
+            picture_bytes: 0,
             overflow: false,
             detail: 0.0,
         }
+    }
+    /// Counts `n` small steps. False: stop, `check` knows why.
+    pub fn go(&mut self, n: usize) -> bool {
+        self.watch.go(n) && !self.overflow
+    }
+    pub fn check(&self) -> Result<(), Error> {
+        self.watch.check()?;
+        if self.overflow {
+            return Err(Error::TooLarge);
+        }
+        Ok(())
     }
     pub fn layer(&mut self, layer: Layer) -> usize {
         self.layers.push(layer);
@@ -233,13 +294,13 @@ impl<'f> Builder<'f> {
     fn room(&mut self, n: usize) -> bool {
         self.count += n;
         self.overflow |= self.count > MAX_ELEMENTS;
-        !self.overflow
+        self.go(n)
     }
     pub fn line(&mut self, batch: usize, a: [f64; 2], b: [f64; 2], width: f64) {
         self.stroke_with_detail(batch, a, b, width, 0.0);
     }
     pub fn stroke_with_detail(&mut self, batch: usize, a: [f64; 2], b: [f64; 2], width: f64, detail: f64) {
-        if !self.room(1) || !(a[0] + a[1] + b[0] + b[1]).is_finite() {
+        if !self.room(LINE) || !(a[0] + a[1] + b[0] + b[1]).is_finite() {
             return;
         }
         let radius = if width.is_finite() { (width / 2.0).clamp(0.0, 1e4) } else { 0.0 };
@@ -253,6 +314,9 @@ impl<'f> Builder<'f> {
             self.line(batch, points[0], points[0], width);
         }
         for w in points.windows(2) {
+            if !self.go(0) {
+                return;
+            }
             self.line(batch, w[0], w[1], width);
         }
     }
@@ -268,6 +332,9 @@ impl<'f> Builder<'f> {
         };
         let (mut step, mut left) = (0, pattern[0]);
         for p in points.windows(2) {
+            if !self.go(0) {
+                return;
+            }
             let (a, b) = (p[0], p[1]);
             let length = (b[0] - a[0]).hypot(b[1] - a[1]);
             if length / w > 20_000.0 {
@@ -276,7 +343,7 @@ impl<'f> Builder<'f> {
             }
             let at = |t: f64| [a[0] + (b[0] - a[0]) * t / length, a[1] + (b[1] - a[1]) * t / length];
             let mut t = 0.0;
-            while t < length {
+            while t < length && self.go(0) {
                 let end = (t + left).min(length);
                 if step % 2 == 0 {
                     self.line(batch, at(t), at(end), width);
@@ -298,6 +365,14 @@ impl<'f> Builder<'f> {
     }
     pub fn quad(&mut self, batch: usize, q: [[f64; 2]; 4]) {
         self.vertices(batch, &[q[0], q[1], q[2], q[0], q[2], q[3]], 0.0);
+        // If it is narrower than a pixel, its middle is still seen.
+        let middle = |i: usize, k: usize| [(q[i][0] + q[k][0]) / 2.0, (q[i][1] + q[k][1]) / 2.0];
+        let lines = [[middle(3, 0), middle(1, 2)], [middle(0, 1), middle(2, 3)]];
+        let [a, b] = lines.map(|l| (l[1][0] - l[0][0]).hypot(l[1][1] - l[0][1]));
+        if a.min(b) < NARROW {
+            let l = lines[(b > a) as usize];
+            self.line(batch, l[0], l[1], 0.0);
+        }
     }
     pub fn vertices(&mut self, batch: usize, points: &[[f64; 2]], detail: f64) {
         if !self.room(points.len()) || points.iter().any(|p| !(p[0] + p[1]).is_finite()) {
@@ -318,28 +393,52 @@ impl<'f> Builder<'f> {
         }
         let origin = self.origin;
         let mut made: Vec<Vertex> = Vec::new();
+        let corners = contours.iter().map(Vec::len).sum();
+        if !self.go(corners) {
+            return;
+        }
         let limit = MAX_ELEMENTS.saturating_sub(self.count);
-        fill(contours, rule, &mut |t| {
-            if made.len() < limit {
+        let mut size = 0.0;
+        let watch = &mut self.watch;
+        fill(contours, rule, &mut || watch.go(200_000), &mut |t| {
+            size += (t.bottom - t.top) * (t.x[1] - t.x[0] + t.x[3] - t.x[2]) / 2.0;
+            // One more than there is room for: so the limit is noticed.
+            if made.len() <= limit {
                 made.extend(triangles(t, origin, detail as f32));
             }
         });
-        self.add_filled(batch, made, contours);
+        self.add_filled(batch, &made, contours);
+        // What is narrower than a pixel gets a line around it, or it would break up.
+        let around: f64 = contours.iter().map(|c| length(c)).sum();
+        if detail == 0.0 && size > 0.0 && 2.0 * size < NARROW * around {
+            for c in contours {
+                self.polyline(batch, c, 0.0);
+                if let (Some(&a), Some(&b)) = (c.first(), c.last()) {
+                    self.line(batch, b, a, 0.0);
+                }
+            }
+        }
     }
     /// For areas that were cut into triangles elsewhere, by `cut`.
-    pub fn add_filled(&mut self, batch: usize, mut made: Vec<Vertex>, contours: &[Vec<[f64; 2]>]) {
+    pub fn add_filled(&mut self, batch: usize, made: &[Vertex], contours: &[Vec<[f64; 2]>]) {
         if !self.room(made.len()) {
             return;
         }
         for &p in contours.iter().flatten() {
             self.bounds.add(p, 0.0);
         }
-        self.batches[batch].vertices.append(&mut made);
+        self.batches[batch].vertices.extend_from_slice(made);
     }
     pub fn origin(&self) -> [f64; 2] {
         self.origin
     }
+    /// Is there memory for another picture?
+    pub fn picture_room(&self) -> bool {
+        self.picture_bytes < MAX_PICTURES
+    }
     pub fn picture(&mut self, layer: usize, picture: Picture) {
+        // Also the smallest one takes some work to paint.
+        self.picture_bytes += picture.pixels.len() + 200_000;
         let o = self.origin;
         for c in [picture.min, picture.max] {
             self.bounds.add([c[0] as f64 + o[0], c[1] as f64 + o[1]], 0.0);
@@ -349,10 +448,29 @@ impl<'f> Builder<'f> {
         let image = Some(self.pictures.len() - 1);
         self.batches.push(Pending { layer, level: -1000, light, dark, segments: Vec::new(), vertices: Vec::new(), image });
     }
-    pub fn finish(self, background: (Color, Color), bounds: Rect, two_sided: bool) -> Result<Scene, Error> {
-        if self.overflow {
-            return Err(Error::TooLarge);
+    /// The bounds of what is seen at first.
+    pub fn visible_bounds(&self) -> Rect {
+        let mut bounds = Rect::EMPTY;
+        let o = self.origin;
+        let place = |p: [f32; 2]| [p[0] as f64 + o[0], p[1] as f64 + o[1]];
+        for b in self.batches.iter().filter(|b| self.layers[b.layer].visible) {
+            for s in &b.segments {
+                bounds.add(place(s.a), s.radius as f64);
+                bounds.add(place(s.b), s.radius as f64);
+            }
+            b.vertices.iter().for_each(|v| bounds.add(place(v.p), 0.0));
+            if let Some(p) = b.image.map(|i| &self.pictures[i]) {
+                bounds.add(place(p.min), 0.0);
+                bounds.add(place(p.max), 0.0);
+            }
         }
+        if bounds.is_empty() {
+            return self.bounds;
+        }
+        bounds
+    }
+    pub fn finish(self, background: (Color, Color), bounds: Rect, two_sided: bool) -> Result<Scene, Error> {
+        self.check()?;
         let mut scene = Scene {
             origin: self.origin,
             bounds,
@@ -392,8 +510,49 @@ impl<'f> Builder<'f> {
         if scene.batches.is_empty() || bounds.is_empty() {
             return Err(Error::Nothing);
         }
+        if covers(&scene) > MAX_COVERS {
+            return Err(Error::TooLarge);
+        }
         Ok(scene)
     }
+}
+
+/// Areas with a mean width below this, in millimeters, are kept visible when they
+/// are drawn very small.
+const NARROW: f64 = 0.4;
+
+fn length(points: &[[f64; 2]]) -> f64 {
+    points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum()
+}
+
+/// How often all elements together cover the visible part of the drawing, about.
+fn covers(scene: &Scene) -> f64 {
+    let bounds = &scene.bounds;
+    let inside = |min: [f32; 2], max: [f32; 2]| {
+        let mut part = 1.0;
+        for k in 0..2 {
+            let (a, b) = (min[k] as f64 + scene.origin[k], max[k] as f64 + scene.origin[k]);
+            let common = b.min(bounds.max[k]) - a.max(bounds.min[k]);
+            part *= if b > a { (common / (b - a)).clamp(0.0, 1.0) } else { 1.0 };
+        }
+        part
+    };
+    let mut sum = 0.0;
+    for s in &scene.segments {
+        let [min, max] = [f32::min, f32::max].map(|f| [f(s.a[0], s.b[0]), f(s.a[1], s.b[1])]);
+        let r = s.radius;
+        let length = ((s.b[0] - s.a[0]) as f64).hypot((s.b[1] - s.a[1]) as f64);
+        sum += (length + 2.0 * r as f64) * 2.0 * r as f64 * inside([min[0] - r, min[1] - r], [max[0] + r, max[1] + r]);
+    }
+    for t in scene.vertices.chunks_exact(3) {
+        let [a, b, c] = [t[0].p, t[1].p, t[2].p];
+        let [min, max] = [f32::min, f32::max].map(|f| [0, 1].map(|k| f(f(a[k], b[k]), c[k])));
+        let size = ((b[0] - a[0]) as f64 * (c[1] - a[1]) as f64 - (b[1] - a[1]) as f64 * (c[0] - a[0]) as f64).abs() / 2.0;
+        sum += size * inside(min, max);
+    }
+    let [w, h] = bounds.size();
+    let size = w.max(h * 0.05) * h.max(w * 0.05);
+    sum / size.max(1e-9)
 }
 
 fn triangles(t: crate::fill::Trapezoid, origin: [f64; 2], detail: f32) -> impl Iterator<Item = Vertex> {
@@ -406,7 +565,10 @@ fn triangles(t: crate::fill::Trapezoid, origin: [f64; 2], detail: f32) -> impl I
 }
 
 /// Cuts many areas at once, on all processors.
-pub fn cut(areas: &[Vec<Vec<[f64; 2]>>], origin: [f64; 2], cancelled: &(dyn Fn() -> bool + Sync)) -> Vec<Vec<Vertex>> {
+pub fn cut(areas: &[Vec<Vec<[f64; 2]>>], origin: [f64; 2], watch: &Watch) -> Vec<Vec<Vertex>> {
+    // Not all of it can be shared between threads.
+    let (cancelled, start) = (watch.cancelled, watch.start);
+    let stop = || cancelled() || start.elapsed() > MAX_TIME;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let made = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<std::sync::Mutex<Vec<Vertex>>> = areas.iter().map(|_| Default::default()).collect();
@@ -416,18 +578,20 @@ pub fn cut(areas: &[Vec<Vec<[f64; 2]>>], origin: [f64; 2], cancelled: &(dyn Fn()
         for _ in 0..threads {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, relaxed);
-                if i >= areas.len() || cancelled() {
+                if i >= areas.len() || stop() {
                     break;
                 }
-                let mut out = Vec::new();
-                if made.load(relaxed) < MAX_ELEMENTS {
-                    fill(&areas[i], Rule::NonZero, &mut |t| {
-                        if out.len() < MAX_ELEMENTS {
-                            out.extend(triangles(t, origin, 0.0));
-                        }
-                    });
-                }
-                made.fetch_add(out.len(), relaxed);
+                let (mut out, mut counted) = (Vec::new(), 0);
+                fill(&areas[i], Rule::NonZero, &mut || !stop() && made.load(relaxed) <= MAX_ELEMENTS, &mut |t| {
+                    if out.len() - counted > 50_000 {
+                        made.fetch_add(out.len() - counted, relaxed);
+                        counted = out.len();
+                    }
+                    if made.load(relaxed) <= MAX_ELEMENTS {
+                        out.extend(triangles(t, origin, 0.0));
+                    }
+                });
+                made.fetch_add(out.len() - counted, relaxed);
                 *results[i].lock().unwrap() = out;
             });
         }

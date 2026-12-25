@@ -10,6 +10,9 @@ NS_ASSUME_NONNULL_BEGIN
 // `completion` runs on the main thread, and not at all after a newer load.
 - (void)loadURL:(NSURL *)url completion:(nullable void (^)(NSError *_Nullable error))completion;
 - (void)cancel;
+// A preview that is hidden while it loads goes on when it is shown again.
+- (void)suspend;
+- (void)resume;
 
 // For tests.
 @property(nonatomic, readonly) NSView *eventView;

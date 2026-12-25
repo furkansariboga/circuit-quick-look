@@ -65,6 +65,15 @@ fn messages() {
 }
 
 #[test]
+fn byte_order_mark() {
+    for name in SAMPLES {
+        let mut data = b"\xef\xbb\xbf".to_vec();
+        data.extend(sample(name));
+        assert_eq!(try_all(&data), Ok(()), "{name}");
+    }
+}
+
+#[test]
 fn deep_nesting() {
     for n in [200, 100_000, 5_000_000] {
         let mut data = b"(kicad_pcb ".to_vec();
@@ -215,4 +224,119 @@ fn stops_when_asked() {
     assert_eq!(document.draw(0, Lang::English, None, None, &|| true).err(), Some(Error::Cancelled));
     let library = Document::parse(sample("symbols.kicad_sym"), "a", &|| false).unwrap();
     assert!(library.draw(99, Lang::English, None, None, &|| false).is_err());
+}
+
+/// Reads and draws. Stops itself after `limit`, as Finder's thumbnails do.
+fn timed(data: String, limit: f64) -> (Result<circuit_core::document::Drawing, Error>, f64) {
+    use circuit_core::document::Document;
+    let start = Instant::now();
+    let late = || start.elapsed().as_secs_f64() > limit;
+    let result = Document::parse(data.into_bytes(), "test", &late).and_then(|d| d.draw(0, Lang::English, None, None, &late));
+    (result, start.elapsed().as_secs_f64())
+}
+
+/// Names 200 copper layers, and every one of them a hundred times.
+fn on_all_layers(item: &str) -> String {
+    let layers: String = (1..199).map(|i| format!("({i} \"In{i}.Cu\" signal)")).collect();
+    format!("(kicad_pcb (layers (0 \"F.Cu\" signal) {layers}) {})", item.replace("ALL", &"\"*.Cu\" ".repeat(100)))
+}
+
+fn tangle(n: u64) -> String {
+    (0..n).map(|i| format!("(xy {} {})", (i * 7919 % 10_007) as f64 / 100.0, (i * 104_729 % 10_009) as f64 / 100.0)).collect()
+}
+
+#[test]
+fn one_item_can_be_stopped() {
+    // Each of these is one item of the file, and takes much longer than it may.
+    let area = format!("(gr_poly (pts {}) (fill solid) (width 0) (layers ALL))", tangle(6000));
+    let part = format!("(fp_poly (pts {}) (fill solid) (width 0) (layer \"F.Cu\"))", tangle(6000)).repeat(20);
+    let zone = format!("(zone (layer \"F.Cu\") (filled_polygon (pts {})))", tangle(20_000));
+    for item in [area, format!("(footprint \"a\" (layer \"F.Cu\") (at 0 0) {part})"), zone] {
+        let (result, time) = timed(on_all_layers(&item), 0.3);
+        assert_eq!(result.err(), Some(Error::Cancelled));
+        assert!(time < 3.0, "{time}");
+    }
+    let unit = "(symbol \"X_0_1\" (polyline (pts (xy 1 x))))".repeat(30_000);
+    let (result, time) = timed(format!("(kicad_symbol_lib (symbol \"X\" (symbol \"X_500_1\") {unit}))"), 0.3);
+    assert!(result.is_err() && time < 3.0, "{time}");
+    let bad = "(polyline (pts (xy 1 x)))".repeat(1000);
+    let placed = "(symbol (lib_id \"X\") (at 9 9 0))".repeat(50_000);
+    let (result, time) = timed(format!("(kicad_sch (lib_symbols (symbol \"X\" (symbol \"X_1_1\" {bad}))) {placed})"), 0.3);
+    assert_eq!(result.err(), Some(Error::Cancelled));
+    assert!(time < 3.0, "{time}");
+}
+
+#[test]
+fn a_zone_on_many_layers() {
+    let points: String = (0..2000).map(|i| format!("(xy {} {})", i % 50, i / 50)).collect();
+    let (result, time) = timed(on_all_layers(&format!("(zone (layers ALL) (filled_polygon (pts {points})))")), 20.0);
+    // Each layer once: this took gigabytes.
+    let one = timed(format!("(kicad_pcb (zone (layer \"F.Cu\") (filled_polygon (pts {points}))))"), 20.0).0.unwrap();
+    assert_eq!(result.unwrap().scene.vertices.len(), 199 * one.scene.vertices.len());
+    assert!(time < 5.0, "{time}");
+}
+
+#[test]
+fn names_that_grow() {
+    use circuit_core::common::expand;
+    let long = "q".repeat(1_000_000);
+    assert!(expand(&"${A}".repeat(3000), &|_| Some(long.clone())).len() < 2_000_000);
+    assert_eq!(expand("${A}-${B}-${", &|n| (n == "A").then(|| "x".into())), "x-${B}-${");
+}
+
+#[test]
+fn derived_symbols() {
+    // Each looked through its large parent again.
+    let units = "(symbol \"P_2_1\")".repeat(20_000);
+    let derived: String = (0..20_000).map(|i| format!("(symbol \"D{i}\" (extends \"P\"))")).collect();
+    let about = format!("(property \"Description\" \"{}\")", "d".repeat(100_000));
+    let text = format!("(kicad_symbol_lib (symbol \"P\" {about} (symbol \"P_1_1\" (pin input line (at 0 0 0) (length 1))) {units}) {derived})");
+    let start = Instant::now();
+    let document = circuit_core::document::Document::parse(text.into_bytes(), "a", &|| false).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+    assert_eq!(document.items.len(), 20_001);
+    assert!(document.items.iter().all(|i| i.description.len() == 500));
+}
+
+#[test]
+fn covered_many_times() {
+    // Little to read, but a graphics card would need minutes for each picture.
+    for item in ["(gr_rect (start 0 0) (end 100 100) (fill solid) (layer \"F.Cu\"))", "(gr_line (start 0 0) (end 100 100) (width 100) (layer \"F.Cu\"))"] {
+        let result = timed(format!("(kicad_pcb {})", item.repeat(20_000)), 20.0).0;
+        assert_eq!(result.err(), Some(Error::TooLarge));
+        assert!(timed(format!("(kicad_pcb {})", item.repeat(200)), 20.0).0.is_ok());
+    }
+}
+
+#[test]
+fn an_outline_of_equal_lines() {
+    // All ends are at two places. The unused ones were looked for from the beginning.
+    let line = "(gr_line (start 0 0) (end 0 9) (width 0.1) (layer \"Edge.Cuts\"))(gr_line (start 0 9) (end 0 0) (width 0.1) (layer \"Edge.Cuts\"))";
+    let lines = line.repeat(49_000);
+    let (_, time) = timed(format!("(kicad_pcb {lines})"), 20.0);
+    assert!(time < 3.0, "{time}");
+}
+
+#[test]
+fn many_edges_from_one_height() {
+    // They came in the worst order, and each was put in its place one by one.
+    let teeth: String = (0..60_000u64).map(|i| i * 48_271 % 60_013).map(|x| format!("(xy {0} 0) (xy {0}.5 9)", x)).collect();
+    let (_, time) = timed(format!("(kicad_pcb (gr_poly (pts {teeth}) (fill solid) (width 0) (layer \"F.Cu\")))"), 1.0);
+    assert!(time < 5.0, "{time}");
+}
+
+#[test]
+fn many_pictures() {
+    use circuit_core::common::Decoded;
+    use circuit_core::document::Document;
+    let calls = std::cell::Cell::new(0);
+    let source = |_: &[u8]| {
+        calls.set(calls.get() + 1);
+        Some(Decoded { width: 1000, height: 1000, pixels: vec![200; 4_000_000], original: [1000.0; 2], ppi: 300.0 })
+    };
+    let text = format!("(kicad_sch {})", "(image (at 50 50) (data \"AAAA\"))".repeat(500));
+    let document = Document::parse(text.into_bytes(), "a", &|| false).unwrap();
+    let drawing = document.draw(0, Lang::English, None, Some(&source), &|| false).unwrap();
+    assert!(calls.get() < 60, "{}", calls.get());
+    assert!(drawing.note.contains("can't be shown"));
 }

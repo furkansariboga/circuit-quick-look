@@ -109,6 +109,8 @@ void image(const uint8_t *bytes, size_t length, CIRDeliver deliver, void *sink) 
         if (!source) return;
         NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr));
         double w = [properties[(id)kCGImagePropertyPixelWidth] doubleValue], h = [properties[(id)kCGImagePropertyPixelHeight] doubleValue];
+        // A small file can unpack to gigabytes.
+        if (w * h > 200e6) return;
         double ppi = [properties[(id)kCGImagePropertyDPIWidth] doubleValue];
         NSDictionary *options = @{
             (id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,

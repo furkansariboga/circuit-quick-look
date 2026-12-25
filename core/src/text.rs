@@ -97,6 +97,7 @@ const MAX_CHARACTERS: usize = 20_000;
 /// Finds the marks `~{...}`, `^{...}` and `_{...}`, and names such as `{slash}`.
 fn read(text: &str) -> Vec<Vec<Mark>> {
     let c: Vec<char> = text.chars().take(MAX_CHARACTERS).collect();
+    let last = c.iter().rposition(|&c| c == '}');
     let mut lines = vec![Vec::new()];
     let mut open: Vec<(bool, i8)> = vec![(false, 0)];
     let mut i = 0;
@@ -104,7 +105,7 @@ fn read(text: &str) -> Vec<Vec<Mark>> {
         let (bar, script) = *open.last().unwrap();
         let next = c.get(i + 1).copied();
         match c[i] {
-            '~' | '^' | '_' if next == Some('{') && open.len() < 16 && c[i..].contains(&'}') => {
+            '~' | '^' | '_' if next == Some('{') && open.len() < 16 && last > Some(i) => {
                 open.push(match c[i] {
                     '~' => (true, script),
                     '^' => (bar, 1),
@@ -185,6 +186,9 @@ pub fn wrap(fonts: &mut Fonts, text: &str, style: &Style, width: f64) -> String 
         }
         let mut used = 0.0;
         for word in line.split(' ') {
+            if out.len() > 4 * MAX_CHARACTERS {
+                return out;
+            }
             let own = measure(fonts, word, style)[0];
             let space = advance(fonts, ' ', style.face) * style.width;
             if used > 0.0 && used + space + own > width {
@@ -197,15 +201,28 @@ pub fn wrap(fonts: &mut Fonts, text: &str, style: &Style, width: f64) -> String 
             out.push_str(word);
             used += own.max(1e-9);
         }
-        if out.len() > 4 * MAX_CHARACTERS {
-            break;
-        }
     }
     out
 }
 
+/// The corners of a box around the text, with some space, if it is drawn at `at`.
+pub fn frame(fonts: &mut Fonts, text: &str, at: [f64; 2], style: &Style) -> [[f64; 2]; 4] {
+    let [w, h] = measure(fonts, text, style);
+    let (w, space) = (w - 0.2 * style.width, 0.35 * style.height);
+    let start = |side: i8, size: f64| -(side as f64 + 1.0) / 2.0 * size;
+    let (x, y) = (start(style.h, w), start(style.v, h));
+    let (sin, cos) = style.angle.to_radians().sin_cos();
+    [[x - space, y - space], [x + w + space, y - space], [x + w + space, y + h + space], [x - space, y + h + space]].map(|p| {
+        let x = if style.mirror { -p[0] } else { p[0] };
+        [at[0] + x * cos + p[1] * sin, at[1] - x * sin + p[1] * cos]
+    })
+}
+
 pub fn draw(b: &mut Builder, batch: usize, text: &str, at: [f64; 2], style: &Style) {
     if style.height.abs() < 1e-4 || style.width.abs() < 1e-4 || text.is_empty() {
+        return;
+    }
+    if !b.go(text.len().min(MAX_CHARACTERS)) {
         return;
     }
     let lines = read(text);
@@ -239,6 +256,9 @@ pub fn draw(b: &mut Builder, batch: usize, text: &str, at: [f64; 2], style: &Sty
         };
         let mut bar_start = None;
         for (i, m) in line.iter().enumerate() {
+            if !b.go(10) {
+                return;
+            }
             let scale = scale_of(m.script);
             let shift = match m.script {
                 1 => 0.5 * style.height,

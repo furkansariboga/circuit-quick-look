@@ -1,12 +1,13 @@
 //! Schematics and symbol libraries.
 use crate::camera::Rect;
-use crate::common::{expand, picture, place, points, stroke, text_style, ImageSource, Point};
+use crate::common::{expand, in_other_cell, picture, place, points, stroke, text_style, word, ImageSource, Point};
 use crate::error::{Error, Lang};
 use crate::fill::Rule;
 use crate::scene::{arc_points, arc_through, bezier, Builder, Color, Layer, Scene, FRONT};
 use crate::sexpr::{Node, Tree};
 use crate::text::{self, Fonts, Style};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 pub struct Info {
     pub size: [f64; 2],
@@ -59,6 +60,8 @@ struct Drawing<'a, 'f> {
     labels: usize,
     sheets: usize,
     notes: usize,
+    /// The colors that the file has chosen itself.
+    colors: HashMap<Color, i32>,
     info: Info,
 }
 
@@ -130,8 +133,8 @@ fn readable(c: Color) -> (Color, Color) {
 }
 
 impl<'a, 'f> Drawing<'a, 'f> {
-    fn new(fonts: Fonts<'f>, images: Option<ImageSource<'a>>, lang: Lang) -> Self {
-        let mut b = Builder::new([0.0; 2], fonts);
+    fn new(fonts: Fonts<'f>, images: Option<ImageSource<'a>>, lang: Lang, cancelled: &'f (dyn Fn() -> bool + Sync)) -> Self {
+        let mut b = Builder::new([0.0; 2], fonts, cancelled);
         b.detail = 0.6;
         let mut level = 0;
         let mut add = |english: &str, turkish: &str, c: (Color, Color)| {
@@ -156,14 +159,15 @@ impl<'a, 'f> Drawing<'a, 'f> {
         let labels = add("Labels", "Etiketler", LABEL);
         let fields = add("References and values", "Referans ve değerler", FIELD);
         let info = Info { size: [0.0; 2], symbols: 0, wires: 0, sheets: 0, pins: 0, units: 0, unknown: 0 };
-        Drawing { b, images, page, symbols, pins, fields, wires, labels, sheets, notes, info }
+        Drawing { b, images, page, symbols, pins, fields, wires, labels, sheets, notes, colors: HashMap::new(), info }
     }
 
     /// A batch in these colors, or in that which the file wants.
     fn batch(&mut self, layer: usize, level: i32, colors: (Color, Color), own: Option<Color>) -> usize {
         let Some(own) = own else { return self.b.batch(layer, level * 4096, Some(colors)) };
         // A place of its own for each color. Few files have more than some.
-        let key = 1 + (own[0] as i32 * 7 + own[1] as i32 * 13 + own[2] as i32 * 29 + own[3] as i32) % 4095;
+        let next = 1 + self.colors.len() as i32 % 4095;
+        let key = *self.colors.entry(own).or_insert(next);
         self.b.batch(layer, level * 4096 + key, Some(readable(own)))
     }
 
@@ -196,7 +200,7 @@ impl<'a, 'f> Drawing<'a, 'f> {
             _ => return false,
         };
         let line: Vec<Point> = line.into_iter().map(map).collect();
-        if line.is_empty() {
+        if line.is_empty() || !self.b.go(line.len()) {
             return true;
         }
         let (width, style) = stroke(item);
@@ -225,7 +229,7 @@ impl<'a, 'f> Drawing<'a, 'f> {
     }
 
     /// Draws a unit of a library symbol.
-    fn symbol(&mut self, symbol: &Symbol, unit: u32, style: u32, to: &Placement) {
+    fn symbol(&mut self, symbol: &Symbol, unit: u32, style: u32, to: &Placement, others: &HashMap<String, String>) {
         let numbers = !symbol.node.find("pin_numbers").is_some_and(|n| n.on("hide"));
         let names = symbol.node.find("pin_names");
         let offset = names.and_then(|n| n.num_of("offset")).unwrap_or(0.508).clamp(0.0, 50.0);
@@ -233,8 +237,11 @@ impl<'a, 'f> Drawing<'a, 'f> {
         let map = |p: Point| to.apply(p);
         for part in symbol.parts(unit, style) {
             for item in part.lists() {
+                if !self.b.go(10) {
+                    return;
+                }
                 match item.tag() {
-                    b"pin" => self.pin(item, to, numbers, names.then_some(offset)),
+                    b"pin" => self.pin(item, to, numbers, names.then_some(offset), others),
                     b"text" => {
                         let (mut s, hidden) = text_style(item);
                         let Some((at, angle)) = place(item).filter(|_| !hidden) else { continue };
@@ -243,7 +250,7 @@ impl<'a, 'f> Drawing<'a, 'f> {
                         s.angle = if turned { 90.0 } else { 0.0 };
                         s.mirror = false;
                         let batch = self.batch(self.symbols, 1, OUTLINE, None);
-                        self.text(batch, &item.arg_text(0), to.apply(at), &s);
+                        self.text(batch, &word(item, 0), to.apply(at), &s);
                     }
                     b"symbol" | b"property" => {}
                     _ => {
@@ -254,7 +261,7 @@ impl<'a, 'f> Drawing<'a, 'f> {
         }
     }
 
-    fn pin(&mut self, item: Node, to: &Placement, numbers: bool, names: Option<f64>) {
+    fn pin(&mut self, item: Node, to: &Placement, numbers: bool, names: Option<f64>, others: &HashMap<String, String>) {
         let Some((at, angle)) = place(item) else { return };
         if item.on("hide") {
             return;
@@ -307,7 +314,9 @@ impl<'a, 'f> Drawing<'a, 'f> {
         }
         if let (Some(n), Some(offset)) = (item.find("name"), names) {
             let (mut s, hidden) = text_style(n);
-            let content = n.arg_text(0);
+            // A symbol can use a pin for something else, which has a name of its own.
+            let chosen = item.find("number").filter(|_| !others.is_empty()).and_then(|n| others.get(&*n.arg_text(0)));
+            let content = chosen.map_or_else(|| n.arg_text(0), |c| c.as_str().into());
             if !hidden && !content.is_empty() && content != "~" {
                 s.angle = turn;
                 let batch = self.batch(self.pins, 1, NAME, None);
@@ -332,7 +341,7 @@ impl<'a, 'f> Drawing<'a, 'f> {
             return;
         }
         let Some((at, angle)) = place(item) else { return };
-        let content = if item.on("show_name") { format!("{}: {content}", item.arg_text(0)) } else { content.to_string() };
+        let content = if item.on("show_name") { format!("{}: {content}", word(item, 0)) } else { content.to_string() };
         let vertical = (angle / 90.0).round() as i64 & 1 == 1;
         let own = item.find("effects").and_then(|e| e.find("font")).and_then(own_color);
         let batch = self.batch(layer, 3, colors, own);
@@ -361,25 +370,32 @@ impl<'a, 'f> Drawing<'a, 'f> {
         let unit = item.num_of("unit").unwrap_or(1.0).max(1.0) as u32;
         let style = item.num_of("body_style").or(item.num_of("convert")).unwrap_or(1.0).max(1.0) as u32;
         let mut several = false;
+        let others: HashMap<String, String> =
+            item.all("pin").filter_map(|p| Some((p.arg_text(0).into_owned(), p.value("alternate")?.into_owned()))).collect();
+        let before = std::mem::replace(&mut self.b.bounds, Rect::EMPTY);
         match library.get(&*name) {
             Some(s) => {
                 several = s.units > 1;
-                self.symbol(s, unit, style, &to);
+                self.symbol(s, unit, style, &to, &others);
             }
             None => self.info.unknown += 1,
         }
-        if item.on("dnp") {
-            // Not to be fitted: crossed out.
+        if item.on("dnp") && !self.b.bounds.is_empty() {
+            // Not to be fitted: crossed out. The position can be at its edge.
             let batch = self.batch(self.symbols, 4, two(0xd03030, 0xff6a60), None);
-            const R: f64 = 2.0;
-            self.b.line(batch, [at[0] - R, at[1] - R], [at[0] + R, at[1] + R], 0.3);
-            self.b.line(batch, [at[0] - R, at[1] + R], [at[0] + R, at[1] - R], 0.3);
+            let Rect { min, max } = self.b.bounds;
+            self.b.line(batch, min, max, 0.3);
+            self.b.line(batch, [min[0], max[1]], [max[0], min[1]], 0.3);
         }
+        self.b.bounds.join(&before);
         let values: HashMap<String, String> =
-            item.all("property").map(|p| (p.arg_text(0).to_uppercase(), p.arg_text(1).into_owned())).collect();
+            item.all("property").map(|p| (word(p, 0).to_uppercase(), word(p, 1).into_owned())).collect();
         for p in item.all("property") {
-            let mut content = p.arg_text(1).into_owned();
-            if several && p.arg_text(0) == "Reference" {
+            if !self.b.go(10) {
+                return;
+            }
+            let mut content = word(p, 1).into_owned();
+            if several && word(p, 0) == "Reference" {
                 content.push_str(&letters(unit));
             }
             let content = expand(&content, &|name| values.get(&name.to_uppercase()).cloned());
@@ -467,8 +483,8 @@ impl<'a, 'f> Drawing<'a, 'f> {
         let batch = self.batch(self.sheets, 1, SHEET, item.find("stroke").and_then(own_color));
         self.b.styled(batch, &[c[0], c[1], c[2], c[3], c[0]], if width > 0.0 { width } else { THIN }, style);
         for p in item.all("property") {
-            let content = p.arg_text(1);
-            let file = matches!(&*p.arg_text(0), "Sheetfile" | "Sheet file");
+            let content = word(p, 1);
+            let file = matches!(&*word(p, 0), "Sheetfile" | "Sheet file");
             let content = if file { format!("File: {content}") } else { content.into_owned() };
             self.field(p, &content, None, self.sheets, if file { HIERARCHICAL } else { SHEET });
         }
@@ -566,6 +582,12 @@ impl<'a, 'f> Drawing<'a, 'f> {
             b"text_box" => self.text_box(item, true),
             b"table" => {
                 for cell in item.find("cells").into_iter().flat_map(|c| c.lists()) {
+                    if !self.b.go(10) {
+                        return;
+                    }
+                    if in_other_cell(cell) {
+                        continue;
+                    }
                     self.text_box(cell, true);
                 }
             }
@@ -686,6 +708,8 @@ pub struct Symbol<'t> {
     node: Node<'t>,
     /// Has the fields.
     own: Node<'t>,
+    /// The parts of the drawing, with their unit and style.
+    parts: Rc<Vec<(u32, u32, Node<'t>)>>,
     pub units: u32,
 }
 
@@ -698,31 +722,56 @@ impl<'t> Symbol<'t> {
         Some((words.next()?.parse().ok()?, style))
     }
     fn parts(&self, unit: u32, style: u32) -> Vec<Node<'t>> {
-        let fits = |part: &Node| Self::unit_of(*part).is_some_and(|(u, s)| (u == 0 || u == unit) && (s == 0 || s == style));
-        let mut parts: Vec<Node> = self.node.all("symbol").filter(fits).collect();
+        let fits = |p: &&(u32, u32, Node)| (p.0 == 0 || p.0 == unit) && (p.1 == 0 || p.1 == style);
+        let mut parts: Vec<Node> = self.parts.iter().filter(fits).map(|p| p.2).collect();
         parts.push(self.node);
         parts
     }
-    pub fn field(&self, name: &str) -> Option<String> {
-        let get = |n: Node<'t>| n.all("property").find(|p| p.arg_text(0) == name).map(|p| p.arg_text(1).into_owned());
-        get(self.own).or_else(|| get(self.node)).filter(|v| !v.is_empty() && v != "~")
+    /// For the list. `known`: those of the parents, by their place in the file.
+    pub fn description(&self, known: &mut HashMap<u32, String>) -> String {
+        let get = |n: Node| ["Description", "ki_description"].map(|name| field(n, name).filter(|v| !v.is_empty() && v != "~"));
+        let short = |v: Option<String>| v.unwrap_or_default().chars().take(MAX_DESCRIPTION).collect::<String>();
+        let [new, old] = get(self.own);
+        if new.is_some() || self.own.index() == self.node.index() {
+            return short(new.or(old));
+        }
+        let parent = known.entry(self.node.index()).or_insert_with(|| {
+            let [new, old] = get(self.node);
+            short(new.or(old))
+        });
+        old.map_or_else(|| parent.clone(), |old| short(Some(old)))
     }
 }
+
+/// In characters. Many symbols can have the same one from their parent.
+const MAX_DESCRIPTION: usize = 500;
+
+fn field(symbol: Node, name: &str) -> Option<String> {
+    symbol.all("property").find(|p| word(*p, 0) == name).map(|p| word(p, 1).into_owned())
+}
+
+/// Unit, body style and drawing of each part.
+type Parts<'t> = Rc<Vec<(u32, u32, Node<'t>)>>;
 
 /// All symbols in a list, in the order of the file.
 pub fn symbols<'t>(list: Node<'t>) -> Vec<Symbol<'t>> {
     let all: HashMap<String, Node<'t>> = list.all("symbol").map(|s| (s.arg_text(0).into_owned(), s)).collect();
+    // Many symbols can be derived from the same one.
+    let mut known: HashMap<u32, Parts<'t>> = HashMap::new();
+    let mut parents: HashMap<u32, Option<Node<'t>>> = HashMap::new();
     list.all("symbol")
         .map(|own| {
             let mut node = own;
             for _ in 0..16 {
                 // The parent can have the name of the library in front.
-                let Some(parent) = node.value("extends") else { break };
-                let Some(&next) = all.get(&*parent) else { break };
+                let find = || node.value("extends").and_then(|name| all.get(&*name).copied());
+                let Some(next) = *parents.entry(node.index()).or_insert_with(find) else { break };
                 node = next;
             }
-            let units = node.all("symbol").filter_map(Symbol::unit_of).map(|u| u.0).max().unwrap_or(1).clamp(1, 500);
-            Symbol { name: own.arg_text(0).into_owned(), node, own, units }
+            let read = || node.all("symbol").filter_map(|p| Symbol::unit_of(p).map(|(u, s)| (u, s, p))).collect::<Vec<_>>().into();
+            let parts = known.entry(node.index()).or_insert_with(read).clone();
+            let units = parts.iter().map(|p| p.0).max().unwrap_or(1).clamp(1, 500);
+            Symbol { name: own.arg_text(0).into_owned(), node, own, parts, units }
         })
         .collect()
 }
@@ -733,51 +782,57 @@ pub fn read<'a, 'f>(
     fonts: Fonts<'f>,
     images: Option<ImageSource<'a>>,
     lang: Lang,
-    cancelled: &dyn Fn() -> bool,
+    cancelled: &'f (dyn Fn() -> bool + Sync),
 ) -> Result<(Scene, Info), Error> {
-    let mut d = Drawing::new(fonts, images, lang);
+    let mut d = Drawing::new(fonts, images, lang, cancelled);
     let library: HashMap<String, Symbol> =
         root.find("lib_symbols").map(symbols).unwrap_or_default().into_iter().map(|s| (s.name.clone(), s)).collect();
     let size = d.page(root, file, lang);
     let page = Rect { min: [0.0; 2], max: size };
     d.b.bounds = Rect::EMPTY;
-    for (n, item) in root.lists().enumerate() {
-        if n % 512 == 0 && cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if d.b.overflow {
-            return Err(Error::TooLarge);
+    for item in root.lists() {
+        if !d.b.go(10) {
+            break;
         }
         if !matches!(item.tag(), b"lib_symbols" | b"title_block" | b"paper" | b"page" | b"symbol_instances" | b"sheet_instances") {
             d.item(item, &library);
         }
     }
-    // What was put beside the page is shown too, unless it is very far away.
+    d.b.check()?;
+    // What was put beside the page is shown too. But if it is far away, the page
+    // would get too small, and one has to zoom out to see it.
     let mut bounds = page;
-    let content = d.b.bounds;
-    if !content.is_empty() && content.size()[0].max(content.size()[1]) < 6.0 * size[0].max(size[1]) {
-        bounds.join(&content);
+    bounds.join(&d.b.bounds);
+    if bounds.size()[0] > 1.8 * size[0] || bounds.size()[1] > 1.8 * size[1] {
+        bounds = page;
     }
     d.info.size = size;
     Ok((d.b.finish(AROUND, bounds, false)?, d.info))
 }
 
 /// One symbol of a library, with all of its units side by side.
-pub fn read_symbol<'f>(tree: &Tree, index: usize, fonts: Fonts<'f>, lang: Lang) -> Result<(Scene, Info), Error> {
+pub fn read_symbol<'f>(
+    tree: &Tree,
+    index: usize,
+    fonts: Fonts<'f>,
+    lang: Lang,
+    cancelled: &'f (dyn Fn() -> bool + Sync),
+) -> Result<(Scene, Info), Error> {
     let all = symbols(tree.root());
     let symbol = all.get(index).ok_or(Error::Nothing)?;
-    let mut d = Drawing::new(fonts, None, lang);
+    let mut d = Drawing::new(fonts, None, lang, cancelled);
+    let none = HashMap::new();
     let mut x = 0.0;
     let mut all_bounds = Rect::EMPTY;
     for unit in 1..=symbol.units {
         // First to see how large it is, then at its place.
         d.b.bounds = Rect::EMPTY;
-        let mut probe = Drawing::new(Fonts::new(d.b.fonts.system), None, lang);
+        let mut probe = Drawing::new(Fonts::new(d.b.fonts.system), None, lang, cancelled);
         let zero = Placement::new([0.0; 2], 0.0, "");
-        probe.symbol(symbol, unit, 1, &zero);
-        if d.b.overflow || probe.b.overflow {
-            return Err(Error::TooLarge);
-        }
+        d.b.go(symbol.parts.len());
+        probe.symbol(symbol, unit, 1, &zero, &none);
+        d.b.check()?;
+        probe.b.check()?;
         let size = probe.b.bounds;
         if size.is_empty() {
             if symbol.units == 1 {
@@ -787,7 +842,7 @@ pub fn read_symbol<'f>(tree: &Tree, index: usize, fonts: Fonts<'f>, lang: Lang) 
         }
         let shift = if unit == 1 { 0.0 } else { x - size.min[0] };
         let to = Placement::new([shift, 0.0], 0.0, "");
-        d.symbol(symbol, unit, 1, &to);
+        d.symbol(symbol, unit, 1, &to, &none);
         if symbol.units > 1 {
             let style = Style { v: -1, height: 1.8, width: 1.8, ..Style::default() };
             let batch = d.batch(d.notes, 2, TEXT, None);
@@ -796,10 +851,11 @@ pub fn read_symbol<'f>(tree: &Tree, index: usize, fonts: Fonts<'f>, lang: Lang) 
         }
         if unit == 1 {
             // The fields are at their places around the first unit.
-            for p in symbol.own.all("property").chain(symbol.node.all("property").filter(|p| {
-                symbol.node.index() != symbol.own.index() && !symbol.own.all("property").any(|o| o.arg_text(0) == p.arg_text(0))
-            })) {
-                let content = p.arg_text(1).into_owned();
+            let own: HashSet<String> = symbol.own.all("property").map(|p| word(p, 0).into_owned()).collect();
+            let derived = symbol.node.index() != symbol.own.index();
+            let more = symbol.node.all("property").filter(|p| derived && !own.contains(&*word(*p, 0)));
+            for p in symbol.own.all("property").chain(more) {
+                let content = word(p, 1).into_owned();
                 let (style, hidden) = text_style(p);
                 let Some((at, angle)) = place(p).filter(|_| !hidden && !content.is_empty()) else { continue };
                 let turned = (angle / 90.0).round() as i64 & 1 == 1 || (angle / 900.0).round() as i64 & 1 == 1;

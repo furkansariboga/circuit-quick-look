@@ -2,9 +2,13 @@
 //! there is no Metal. Same result as the shaders in the viewer.
 use crate::camera::Camera;
 use crate::scene::{Color, Scene};
+use std::time::{Duration, Instant};
 
 /// Texts that would be smaller than this many pixels are left out.
 pub const SMALLEST_TEXT: f64 = 2.5;
+
+/// After this time the picture stays as it is. Ordinary ones need less than 1 %.
+const MAX_TIME: Duration = Duration::from_secs(6);
 
 pub struct Options<'a> {
     pub dark: bool,
@@ -23,14 +27,27 @@ struct Canvas {
     painted: Vec<u8>,
     batch: u8,
     color: Color,
+    start: Instant,
+    /// Rows and pixels since the last look at the clock.
+    work: usize,
+    late: bool,
 }
 
 impl Canvas {
+    fn go(&mut self) -> bool {
+        self.work += 4;
+        if self.work > 4_000_000 {
+            self.work = 0;
+            self.late |= self.start.elapsed() > MAX_TIME;
+        }
+        !self.late
+    }
     fn span(&mut self, y: usize, x0: f64, x1: f64) {
         // Pixels whose center is inside.
         let first = (x0 - 0.5).ceil().max(0.0) as usize;
         let end = ((x1 - 0.5).floor() + 1.0).clamp(0.0, self.width as f64) as usize;
         let [r, g, b, a] = self.color.map(u32::from);
+        self.work += end.saturating_sub(first) + 4;
         for i in y * self.width + first..(y * self.width + end).max(y * self.width + first) {
             if self.painted[i] != self.batch {
                 self.painted[i] = self.batch;
@@ -52,6 +69,9 @@ impl Canvas {
         let n = if l > 1e-9 { [-dy / l * r, dx / l * r] } else { [0.0; 2] };
         let corners = [[a[0] + n[0], a[1] + n[1]], [b[0] + n[0], b[1] + n[1]], [b[0] - n[0], b[1] - n[1]], [a[0] - n[0], a[1] - n[1]]];
         for y in self.rows(a[1].min(b[1]) - r, a[1].max(b[1]) + r) {
+            if !self.go() {
+                return;
+            }
             let v = y as f64 + 0.5;
             let mut x = [f64::INFINITY, f64::NEG_INFINITY];
             for c in [a, b] {
@@ -73,6 +93,9 @@ impl Canvas {
         let top = t[0][1].min(t[1][1]).min(t[2][1]);
         let bottom = t[0][1].max(t[1][1]).max(t[2][1]);
         for y in self.rows(top, bottom) {
+            if !self.go() {
+                return;
+            }
             let mut x = [f64::INFINITY, f64::NEG_INFINITY];
             cross(&t, y as f64 + 0.5, &mut x);
             if x[0] <= x[1] {
@@ -111,6 +134,9 @@ pub fn render(scene: &Scene, camera: &Camera, width: u32, height: u32, options: 
         painted: vec![0; w * h],
         batch: 0,
         color: background,
+        start: Instant::now(),
+        work: 0,
+        late: false,
     };
     let scale = camera.scale * options.pixels * fine as f64;
     let sign = if camera.mirrored { -1.0 } else { 1.0 };
@@ -122,6 +148,9 @@ pub fn render(scene: &Scene, camera: &Camera, width: u32, height: u32, options: 
     let too_small = |detail: f32| detail > 0.0 && (detail as f64) * scale < smallest;
     for i in scene.order(camera.mirrored) {
         let b = &scene.batches[i];
+        if canvas.late {
+            break;
+        }
         if !options.visible.get(b.layer).copied().unwrap_or(true) {
             continue;
         }
@@ -134,6 +163,9 @@ pub fn render(scene: &Scene, camera: &Camera, width: u32, height: u32, options: 
         if let Some(p) = b.image.map(|i| &scene.pictures[i]) {
             let (min, max) = (place(p.min), place(p.max));
             for y in canvas.rows(min[1], max[1]) {
+                if !canvas.go() {
+                    break;
+                }
                 let v = (((y as f64 + 0.5 - min[1]) / (max[1] - min[1])) * p.height as f64) as usize;
                 for x in 0..w {
                     let u = (x as f64 + 0.5 - min[0]) / (max[0] - min[0]);
@@ -147,13 +179,13 @@ pub fn render(scene: &Scene, camera: &Camera, width: u32, height: u32, options: 
             continue;
         }
         for t in scene.vertices[b.vertices.clone()].chunks_exact(3) {
-            if !too_small(t[0].detail) {
+            if canvas.go() && !too_small(t[0].detail) {
                 canvas.triangle([place(t[0].p), place(t[1].p), place(t[2].p)]);
             }
         }
         let thinnest = options.thinnest * fine as f64 / 2.0;
         for s in &scene.segments[b.segments.clone()] {
-            if !too_small(s.detail) {
+            if canvas.go() && !too_small(s.detail) {
                 canvas.capsule(place(s.a), place(s.b), (s.radius as f64 * scale).max(thinnest));
             }
         }

@@ -143,6 +143,10 @@ impl<'a> Node<'a> {
     pub fn is_list(self) -> bool {
         self.raw().kind == Kind::List
     }
+    /// Not a list, and without quotes.
+    pub fn is_word(self) -> bool {
+        self.raw().kind == Kind::Atom
+    }
     fn children(self) -> Children<'a> {
         let raw = self.raw();
         let end = if raw.kind == Kind::List { raw.next } else { self.i + 1 };

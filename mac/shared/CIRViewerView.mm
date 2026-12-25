@@ -150,6 +150,8 @@ static const CGFloat kListWidth = 184, kTop = 34;
     std::vector<char> _visible;       // for each layer; not vector<bool>, it is passed on
     std::vector<size_t> _rows;        // the layers in the list
     BOOL _listHidden, _imageNeeded;
+    BOOL _loading, _suspended;
+    NSURL *_url;
     std::shared_ptr<std::atomic<bool>> _stop;
 }
 
@@ -302,7 +304,20 @@ static NSVisualEffectView *panel(NSView *content) {
     _stop = nullptr;
 }
 
+- (void)suspend {
+    if (!_loading) return;
+    [self cancel];
+    _suspended = YES;
+}
+- (void)resume {
+    if (!_suspended) return;
+    _suspended = NO;
+    if (_document) [self showItem:_item];
+    else [self loadURL:_url completion:nil];
+}
+
 - (void)loadURL:(NSURL *)url completion:(void (^)(NSError *))completion {
+    _url = url;
     _document = nil;
     _item = 0;
     _drawing = nil;  // also keeps the bar and the list away
@@ -325,6 +340,8 @@ static NSVisualEffectView *panel(NSView *content) {
 
 - (void)runLoad:(CIRLoadedDocument * (^)(BOOL (^)(void), NSError **))open item:(NSUInteger)index completion:(void (^)(NSError *))completion {
     [self cancel];
+    _loading = YES;
+    _suspended = NO;
     auto stop = std::make_shared<std::atomic<bool>>(false);
     _stop = stop;
     id<MTLDevice> device = _usesGraphicsCard ? (_metalView.device ?: MTLCreateSystemDefaultDevice()) : nil;
@@ -338,12 +355,27 @@ static NSVisualEffectView *panel(NSView *content) {
         dispatch_async(dispatch_get_main_queue(), ^{
             CIRViewerView *view = weakSelf;
             if (!view || *stop) return;
+            view->_loading = NO;
             [view->_spinner stopAnimation:nil];
             if (drawing) [view showDrawing:drawing of:document item:index renderer:renderer device:device];
             else [view showProblem:error of:document];
             if (completion) completion(error);
         });
     });
+}
+
+// For a file that was just opened.
+- (void)prepareListForItem:(NSUInteger)index {
+    _faces.selectedSegment = 0;
+    BOOL library = _document.kind == CIRLibrary;
+    _listButton.title = library ? CIRText(@"Symbols", @"Semboller") : CIRText(@"Layers", @"Katmanlar");
+    _listButton.toolTip = library ? CIRText(@"Show or hide the list of symbols", @"Sembol listesini göster veya gizle")
+                                  : CIRText(@"Show or hide the list of layers", @"Katman listesini göster veya gizle");
+    [_listButton setAccessibilityLabel:_listButton.toolTip];
+    _table.selectionHighlightStyle = library ? NSTableViewSelectionHighlightStyleRegular : NSTableViewSelectionHighlightStyleNone;
+    [_table reloadData];
+    [_table scrollRowToVisible:0];
+    if (library) [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:index] byExtendingSelection:NO];
 }
 
 - (void)showProblem:(NSError *)error of:(CIRLoadedDocument *)document {
@@ -354,7 +386,7 @@ static NSVisualEffectView *panel(NSView *content) {
     // Another symbol of the library can still be fine.
     if (document.kind == CIRLibrary && !_document) {
         _document = document;
-        [_table reloadData];
+        [self prepareListForItem:_item];
     }
     [self updateLayoutForSize];
 }
@@ -409,16 +441,7 @@ static NSVisualEffectView *panel(NSView *content) {
     _note.stringValue = _note.toolTip = drawing.note;
     _faces.hidden = !v.twoSided;
     if (!sameFile) {
-        _faces.selectedSegment = 0;
-        BOOL library = document.kind == CIRLibrary;
-        _listButton.title = library ? CIRText(@"Symbols", @"Semboller") : CIRText(@"Layers", @"Katmanlar");
-        _listButton.toolTip = library ? CIRText(@"Show or hide the list of symbols", @"Sembol listesini göster veya gizle")
-                                      : CIRText(@"Show or hide the list of layers", @"Katman listesini göster veya gizle");
-        [_listButton setAccessibilityLabel:_listButton.toolTip];
-        _table.selectionHighlightStyle = library ? NSTableViewSelectionHighlightStyleRegular : NSTableViewSelectionHighlightStyleNone;
-        [_table reloadData];
-        [_table scrollRowToVisible:0];
-        if (library) [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:index] byExtendingSelection:NO];
+        [self prepareListForItem:index];
     } else if (document.kind != CIRLibrary) {
         [_table reloadData];
     }

@@ -70,7 +70,7 @@ fn areas() {
     let square = |a: f64, b: f64| vec![[a, a], [b, a], [b, b], [a, b]];
     let area = |contours: &[Vec<[f64; 2]>], rule| {
         let mut sum = 0.0;
-        assert!(fill(contours, rule, &mut |t| sum += (t.bottom - t.top) * (t.x[1] - t.x[0] + t.x[3] - t.x[2]) / 2.0));
+        assert!(fill(contours, rule, &mut || true, &mut |t| sum += (t.bottom - t.top) * (t.x[1] - t.x[0] + t.x[3] - t.x[2]) / 2.0));
         sum
     };
     let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-3, "{a} {b}");
@@ -269,4 +269,136 @@ fn samples_in_both_languages() {
         assert_eq!(s.batches.iter().map(|b| b.vertices.len()).sum::<usize>(), s.vertices.len());
         assert!(s.batches.iter().all(|b| b.layer < s.layers.len() && b.vertices.len() % 3 == 0));
     }
+}
+
+#[test]
+fn zones_in_footprints() {
+    // Their points are places on the board, unlike everything else in a footprint.
+    let d = board(
+        r#"(footprint "a" (layer "F.Cu") (at 100 50 90) (pad "1" smd rect (at 0 0 90) (size 1 1) (layers "F.Cu"))
+             (zone (net 1) (layer "F.Cu") (polygon (pts (xy 90 60) (xy 96 60) (xy 96 64) (xy 90 64)))
+               (filled_polygon (layer "F.Cu") (pts (xy 90 60) (xy 96 60) (xy 96 64) (xy 90 64)))))"#,
+    );
+    Look::at(&d, &["F.Cu"]).check(&[[93.0, 62.0], [100.0, 50.0]], &[[162.0, -43.0], [97.0, 62.0]]);
+}
+
+#[test]
+fn letters_left_free() {
+    let text = |layer: &str| board(&format!(r#"(gr_text "I" (at 50 50) (layer {layer}) (effects (font (size 4 4) (thickness 0.6))))"#));
+    let d = text(r#""F.SilkS" knockout"#);
+    assert!(d.scene.layers.iter().all(|l| l.name != "knockout"));
+    let look = Look::at(&d, &["F.Silkscreen"]);
+    look.check(&[[50.0, 53.0], [51.5, 50.0]], &[[50.0, 57.0], [58.0, 50.0]]);
+    assert_ne!(look.color(50.0, 50.0), look.color(51.5, 50.0));
+    Look::at(&text(r#""F.SilkS""#), &["F.Silkscreen"]).check(&[[50.0, 50.0]], &[[51.5, 50.0]]);
+}
+
+#[test]
+fn layers_named_twice() {
+    let d = board(r#"(footprint "a" (layer "F.Cu") (at 0 0) (pad "" smd rect (at 0 0) (size 1 1) (layers "*.Cu" "F.Cu" "*.Cu")))"#);
+    assert_eq!(d.scene.vertices.len(), 2 * 6);
+}
+
+#[test]
+fn marks_before_names() {
+    let count = |text: &str| {
+        let d = board(&format!(r#"(gr_text {text} (at 0 0) (layer "F.SilkS")) (footprint "a" (layer "F.Cu") (at 9 9) (fp_text {text} (at 0 0) (layer "F.SilkS")))"#));
+        d.scene.segments.len()
+    };
+    assert!(count(r#"locked "user" "HE""#) > 0);
+    let field = |mark: &str| {
+        let d = schematic(&format!(r#"(symbol (lib_id "L:X") (at 100 100 0) (property {mark} "A" "HHH" (at 150 100 0)))"#));
+        let names = Look::at(&d, &["References and values"]);
+        (0..60).filter(|i| names.hit(147.0 + *i as f64 * 0.1, 100.3)).count()
+    };
+    assert!(field("") > 0);
+    assert_eq!(field("private"), field(""));
+}
+
+#[test]
+fn joined_cells() {
+    let d = board(
+        r#"(table (cells (table_cell "A" (start 0 0) (end 20 10) (span 2 1) (layer "F.SilkS")) (table_cell "HIDDEN" (start 10 0) (end 20 10) (span 0 0) (layer "F.SilkS"))))"#,
+    );
+    let one = board(r#"(gr_text_box "A" (start 0 0) (end 20 10) (layer "F.SilkS"))"#);
+    assert_eq!(d.scene.segments.len(), one.scene.segments.len());
+}
+
+#[test]
+fn other_names_of_pins() {
+    let pin = |chosen: &str| {
+        draw(&format!(
+            r#"(kicad_sch (lib_symbols (symbol "L:P" (symbol "P_1_1" (pin input line (at 0 0 0) (length 2) (name "I") (number "3")
+                 (alternate "LONG_NAME" output line))))) (symbol (lib_id "L:P") (at 50 50 0) (pin "3" {chosen})))"#
+        ))
+        .scene
+        .segments
+        .len()
+    };
+    assert!(pin(r#"(alternate "LONG_NAME")"#) > pin("") + 10);
+}
+
+#[test]
+fn not_fitted() {
+    // The cross is over the symbol, also if its position is at one end.
+    let d = schematic(r#"(symbol (lib_id "L:X") (at 100 100 0) (dnp yes))"#);
+    let cross = |p: [f64; 2]| Look::at(&d, &["Symbols"]).color(p[0], p[1]);
+    let plain = schematic(r#"(symbol (lib_id "L:X") (at 100 100 0))"#);
+    // The symbol goes from (99.8, 93.8) to (109.2, 102.2).
+    assert_ne!(cross([104.5, 98.0]), Look::at(&plain, &["Symbols"]).color(104.5, 98.0));
+}
+
+#[test]
+fn far_from_the_page() {
+    let size = |x: f64| schematic(&format!(r#"(wire (pts (xy 10 10) (xy {x} 10)))"#)).scene.bounds.size()[0];
+    assert!((size(200.0) - 297.0).abs() < 0.1);
+    assert!((size(400.0) - 400.0).abs() < 1.0);
+    assert!((size(1200.0) - 297.0).abs() < 0.1);
+}
+
+#[test]
+fn narrow_areas_far_away() {
+    // Much less than a pixel wide, but they may not break up.
+    let d = board(
+        r#"(gr_poly (pts (xy 0 0) (xy 300 100) (xy 300 100.05) (xy 0 0.05)) (fill solid) (width 0) (layer "F.Cu"))
+           (footprint "a" (layer "F.Cu") (at 0 0) (pad "" smd rect (at 150 150 0) (size 280 0.05) (layers "F.Cu")))
+           (gr_rect (start 0 0) (end 300 200) (layer "Edge.Cuts") (width 0.1))"#,
+    );
+    let mut camera = Camera::default();
+    camera.set_view(300.0, 200.0, [0.0; 4]);
+    camera.set_bounds(d.scene.bounds);
+    let paint = |visible: &[bool]| {
+        let options = circuit_core::raster::Options { dark: false, visible, pixels: 1.0, thinnest: 1.0 };
+        circuit_core::raster::render(&d.scene, &camera, 300, 200, &options)
+    };
+    let none = paint(&vec![false; d.scene.layers.len()]);
+    let copper = paint(&d.scene.layers.iter().map(|l| l.name == "F.Cu").collect::<Vec<_>>());
+    let differs = |x: usize, rows: std::ops::Range<usize>| rows.into_iter().any(|y| copper[(y * 300 + x) * 4 + 1] as u32 + 90 < none[(y * 300 + x) * 4 + 1] as u32);
+    for x in 30..270 {
+        assert!(differs(x, 0..120), "the polygon breaks up at {x}");
+        assert!(differs(x, 130..170), "the pad breaks up at {x}");
+    }
+}
+
+#[test]
+fn own_colors_stay_apart() {
+    // These two once counted as the same.
+    let d = schematic(
+        r#"(rectangle (start 10 10) (end 20 20) (stroke (width -1)) (fill (type color) (color 130 0 0 1)))
+           (rectangle (start 30 10) (end 40 20) (stroke (width -1)) (fill (type color) (color 0 70 0 1)))"#,
+    );
+    let look = Look::at(&d, &["Text and graphics"]);
+    let (a, b) = (look.color(15.0, 15.0), look.color(35.0, 15.0));
+    assert!(a[0] > 100 && a[1] < 20 && b[0] < 20 && b[1] > 50, "{a:?} {b:?}");
+}
+
+#[test]
+fn footprints_are_shown_whole() {
+    // It has a piece of an outline, and something on a layer that is off.
+    let d = draw(
+        r#"(footprint "a" (layer "F.Cu") (fp_line (start 0 0) (end 10 0) (layer "Edge.Cuts") (width 0.1))
+             (pad "1" smd rect (at 5 20) (size 4 4) (layers "F.Cu")) (fp_line (start 0 0) (end 500 0) (layer "F.Mask") (width 0.1)))"#,
+    );
+    let b = d.scene.bounds;
+    assert!(b.max[1] >= 22.0 && b.max[0] < 20.0, "{b:?}");
 }

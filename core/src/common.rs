@@ -93,6 +93,9 @@ pub fn stroke(item: Node) -> (f64, Line) {
 
 pub fn picture(b: &mut Builder, layer: usize, item: Node, images: Option<ImageSource>) -> bool {
     let (Some(images), Some((at, _)), Some(data)) = (images, place(item), item.find("data")) else { return false };
+    if !b.picture_room() || !b.go(200_000) {
+        return false;
+    }
     let mut bytes = Vec::new();
     let (mut bits, mut count) = (0u32, 0);
     for c in data.args().flat_map(|part| part.bytes()) {
@@ -133,15 +136,34 @@ pub fn picture(b: &mut Builder, layer: usize, item: Node, images: Option<ImageSo
     true
 }
 
+/// The words and texts of an item, without a mark in front that is not one of them,
+/// such as in `(fp_text locked user "A")` or `(property private "Name" "Value")`.
+pub fn word<'a>(item: Node<'a>, n: usize) -> std::borrow::Cow<'a, str> {
+    let marked = item.arg(0).is_some_and(|a| a.is_word() && matches!(a.bytes(), b"locked" | b"private"));
+    let marked = marked && item.arg(1).is_some_and(|a| !a.is_list());
+    item.arg_text(n + marked as usize)
+}
+
+/// Cells that are joined with their neighbor stay in the file, with a span of 0.
+pub fn in_other_cell(cell: Node) -> bool {
+    cell.find("span").is_some_and(|s| s.num(0) == Some(0.0) || s.num(1) == Some(0.0))
+}
+
 pub fn distance(a: Point, b: Point) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
+
+/// Longer texts are cut off anyway.
+const MAX_EXPANDED: usize = 80_000;
 
 /// Replaces `${NAME}` with what `value` knows.
 pub fn expand(text: &str, value: &dyn Fn(&str) -> Option<String>) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("${") {
+        if out.len() > MAX_EXPANDED {
+            return out;
+        }
         let Some(end) = rest[start..].find('}').map(|n| n + start) else { break };
         out.push_str(&rest[..start]);
         match value(&rest[start + 2..end]) {

@@ -131,6 +131,15 @@ static double difference(NSBitmapImageRep *a, NSBitmapImageRep *b) {
     return total ? sum / total : 1;
 }
 
+// Whether a view of this class, or a button with this title, can be seen.
+static bool shows(NSView *view, Class kind, NSString *title) {
+    if (view.hidden) return false;
+    if ([view isKindOfClass:kind] && (!title || [((NSButton *)view).title isEqual:title])) return true;
+    for (NSView *v in view.subviews)
+        if (shows(v, kind, title)) return true;
+    return false;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 3) return 64;
@@ -281,6 +290,41 @@ int main(int argc, char **argv) {
         [window setContentSize:NSMakeSize(610, 410)];
         for (NSView *v in viewer.subviews)
             if ([v isKindOfClass:NSVisualEffectView.class]) CHECK(v.hidden);
+        [window setContentSize:NSMakeSize(900, 640)];
+
+        // A preview that is hidden while it loads goes on when it is shown again.
+        __block BOOL loaded = NO;
+        [viewer loadURL:[NSURL fileURLWithPath:board] completion:^(NSError *error) { loaded = YES; }];
+        [viewer suspend];
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+        CHECK(!loaded && viewer.infoText.length == 0);
+        [viewer resume];
+        wait(^{ return (BOOL)(viewer.infoText.length > 0); });
+        // One that is already loaded keeps its drawing.
+        NSString *shown = viewer.infoText;
+        s = viewer.cameraState;
+        [viewer suspend];
+        CHECK([viewer.infoText isEqual:shown]);
+        [viewer resume];
+        CHECK([viewer.infoText isEqual:shown] && [viewer.cameraState isEqual:s]);
+        CHECK(coverage(picture(nil)) > 0.005);
+
+        // An empty first symbol gets a message, but the list is there for the others.
+        NSString *library = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".kicad_sym"]];
+        NSString *text = [NSString stringWithContentsOfFile:[samples stringByAppendingPathComponent:names[3]] encoding:NSUTF8StringEncoding error:nil];
+        NSRange symbol = [text rangeOfString:@"(symbol "];
+        text = [text stringByReplacingCharactersInRange:NSMakeRange(symbol.location, 0) withString:@"(symbol \"Empty\")\n  "];
+        [text writeToFile:library atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        CHECK(load(library) != nil);
+        CHECK(viewer.messageText.length > 0 && viewer.rowCount > 2 && [viewer.selectedName isEqual:@"Empty"]);
+        CHECK(shows(viewer, NSTableView.class, nil));
+        [viewer selectRow:1];
+        wait(^{ return (BOOL)(viewer.infoText.length > 0 && [viewer.infoText hasPrefix:viewer.selectedName]); });
+        CHECK(viewer.messageText.length == 0);
+        CHECK(shows(viewer, NSButton.class, @"Symbols") || shows(viewer, NSButton.class, @"Semboller"));
+        picture([output stringByAppendingString:@"/after-empty-symbol.png"]);
+        [NSFileManager.defaultManager removeItemAtPath:library error:nil];
+
         // A new file while the last one is still loading.
         [viewer loadURL:[NSURL fileURLWithPath:board] completion:^(NSError *error) { CHECK(false); }];
         CHECK(load([samples stringByAppendingPathComponent:names[1]]) == nil);
